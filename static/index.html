@@ -1,0 +1,145 @@
+
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cloud Task Manager — REST API Demo</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, sans-serif; }
+        body { background: #f0f4f8; color: #1e293b; padding: 40px 20px; }
+        .container { max-width: 650px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.08); }
+        header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; border-bottom: 1px solid #e2e8f0; padding-bottom: 15px; }
+        h1 { font-size: 22px; color: #0f172a; }
+        .status-badge { font-size: 12px; padding: 4px 10px; border-radius: 20px; background: #dcfce7; color: #166534; font-weight: 600; }
+        .status-badge.error { background: #fee2e2; color: #991b1b; }
+        .form-group { display: flex; flex-direction: column; gap: 10px; margin-bottom: 24px; }
+        input { padding: 10px 14px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 15px; }
+        input:focus { outline: none; border-color: #3b82f6; }
+        button.add-btn { background: #2563eb; color: white; border: none; padding: 11px; border-radius: 8px; font-size: 15px; cursor: pointer; font-weight: 600; transition: 0.2s; }
+        button.add-btn:hover { background: #1d4ed8; }
+        .task-list { list-style: none; display: flex; flex-direction: column; gap: 10px; }
+        .task-item { display: flex; justify-content: space-between; align-items: center; padding: 14px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; }
+        .task-item.done { opacity: 0.65; background: #f1f5f9; }
+        .task-item.done .task-title { text-decoration: line-through; }
+        .task-info { display: flex; flex-direction: column; gap: 4px; }
+        .task-title { font-weight: 600; font-size: 16px; }
+        .task-desc { font-size: 13px; color: #64748b; }
+        .actions { display: flex; gap: 8px; }
+        .btn-sm { padding: 6px 10px; border: none; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 500; }
+        .btn-toggle { background: #e0f2fe; color: #0369a1; }
+        .btn-delete { background: #fee2e2; color: #b91c1c; }
+        .links { margin-top: 24px; padding-top: 15px; border-top: 1px solid #e2e8f0; font-size: 13px; color: #64748b; display: flex; justify-content: space-between; }
+        .links a { color: #2563eb; text-decoration: none; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <header>
+        <h1>☁️ Cloud Task Manager</h1>
+        
+    </header>
+
+    <div class="form-group">
+        <input type="text" id="titleInput" placeholder="Назва завдання" required>
+        <input type="text" id="descInput" placeholder="Опис (необов'язково)">
+        <button class="add-btn" onclick="addTask()">Додати завдання</button>
+    </div>
+
+    <ul id="taskList" class="task-list"></ul>
+
+    <div class="links">
+        
+        
+    </div>
+</div>
+
+<script>
+    async function checkHealth() {
+        const badge = document.getElementById('healthStatus');
+        try {
+            const res = await fetch('/api/health');
+            const data = await res.json();
+            if (res.ok && data.status === 'healthy') {
+                badge.textContent = 'API & DB: Online';
+                badge.classList.remove('error');
+            } else {
+                throw new Error();
+            }
+        } catch {
+            badge.textContent = 'API: Offline';
+            badge.classList.add('error');
+        }
+    }
+
+    async function loadTasks() {
+        const res = await fetch('/api/tasks');
+        const tasks = await res.json();
+        const list = document.getElementById('taskList');
+        list.innerHTML = '';
+
+        if (tasks.length === 0) {
+            list.innerHTML = '<p style="text-align:center; color:#94a3b8;">Список завдань порожній</p>';
+            return;
+        }
+
+        tasks.forEach(task => {
+            const li = document.createElement('li');
+            li.className = `task-item ${task.completed ? 'done' : ''}`;
+            li.innerHTML = `
+                <div class="task-info">
+                    <span class="task-title">${escapeHtml(task.title)}</span>
+                    ${task.description ? `<span class="task-desc">${escapeHtml(task.description)}</span>` : ''}
+                </div>
+                <div class="actions">
+                    <button class="btn-sm btn-toggle" onclick="toggleTask(${task.id}, ${!task.completed})">
+                        ${task.completed ? 'Повернути' : 'Виконано'}
+                    </button>
+                    <button class="btn-sm btn-delete" onclick="deleteTask(${task.id})">Видалити</button>
+                </div>
+            `;
+            list.appendChild(li);
+        });
+    }
+
+    async function addTask() {
+        const titleInput = document.getElementById('titleInput');
+        const descInput = document.getElementById('descInput');
+        if (!titleInput.value.trim()) return alert('Введіть назву завдання!');
+
+        await fetch('/api/tasks', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: titleInput.value, description: descInput.value })
+        });
+
+        titleInput.value = '';
+        descInput.value = '';
+        loadTasks();
+    }
+
+    async function toggleTask(id, completed) {
+        await fetch(`/api/tasks/${id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ completed })
+        });
+        loadTasks();
+    }
+
+    async function deleteTask(id) {
+        await fetch(`/api/tasks/${id}`, { method: 'DELETE' });
+        loadTasks();
+    }
+
+    function escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
+    }
+
+    checkHealth();
+    loadTasks();
+</script>
+</body>
+</html>
