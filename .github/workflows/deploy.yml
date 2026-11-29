@@ -6,8 +6,9 @@ on:
       - main
 
 permissions:
-  id-token: write # Видача OIDC-токена GitHub без збережених секретів
+  id-token: write 
   contents: read
+
 
 jobs:
   deploy:
