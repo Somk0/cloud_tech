@@ -1,23 +1,34 @@
-
 <!DOCTYPE html>
 <html lang="uk">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Cloud Task Manager — REST API Demo</title>
+    <title>Cloud Task Manager</title>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, sans-serif; }
         body { background: #f0f4f8; color: #1e293b; padding: 40px 20px; }
         .container { max-width: 650px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.08); }
-        header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; border-bottom: 1px solid #e2e8f0; padding-bottom: 15px; }
+        header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; border-bottom: 1px solid #e2e8f0; padding-bottom: 15px; flex-wrap: wrap; gap: 10px; }
         h1 { font-size: 22px; color: #0f172a; }
         .status-badge { font-size: 12px; padding: 4px 10px; border-radius: 20px; background: #dcfce7; color: #166534; font-weight: 600; }
         .status-badge.error { background: #fee2e2; color: #991b1b; }
-        .form-group { display: flex; flex-direction: column; gap: 10px; margin-bottom: 24px; }
+
+        .tabs { display: flex; gap: 10px; margin-bottom: 18px; }
+        .tab-btn { flex: 1; padding: 10px; border: 1px solid #cbd5e1; background: #f8fafc; border-radius: 8px; cursor: pointer; font-weight: 600; color: #475569; }
+        .tab-btn.active { background: #2563eb; color: #fff; border-color: #2563eb; }
+
+        .form-group { display: flex; flex-direction: column; gap: 10px; margin-bottom: 20px; }
         input { padding: 10px 14px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 15px; }
         input:focus { outline: none; border-color: #3b82f6; }
-        button.add-btn { background: #2563eb; color: white; border: none; padding: 11px; border-radius: 8px; font-size: 15px; cursor: pointer; font-weight: 600; transition: 0.2s; }
-        button.add-btn:hover { background: #1d4ed8; }
+        button.primary-btn { background: #2563eb; color: white; border: none; padding: 11px; border-radius: 8px; font-size: 15px; cursor: pointer; font-weight: 600; transition: 0.2s; }
+        button.primary-btn:hover { background: #1d4ed8; }
+
+        .error-msg { color: #b91c1c; background: #fee2e2; padding: 10px; border-radius: 8px; font-size: 14px; margin-bottom: 14px; display: none; }
+
+        .user-bar { display: flex; justify-content: space-between; align-items: center; background: #f8fafc; padding: 10px 14px; border-radius: 8px; margin-bottom: 20px; border: 1px solid #e2e8f0; }
+        .logout-btn { background: #e2e8f0; color: #334155; border: none; padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 600; }
+        .logout-btn:hover { background: #cbd5e1; }
+
         .task-list { list-style: none; display: flex; flex-direction: column; gap: 10px; }
         .task-item { display: flex; justify-content: space-between; align-items: center; padding: 14px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; }
         .task-item.done { opacity: 0.65; background: #f1f5f9; }
@@ -31,6 +42,7 @@
         .btn-delete { background: #fee2e2; color: #b91c1c; }
         .links { margin-top: 24px; padding-top: 15px; border-top: 1px solid #e2e8f0; font-size: 13px; color: #64748b; display: flex; justify-content: space-between; }
         .links a { color: #2563eb; text-decoration: none; }
+        .hidden { display: none; }
     </style>
 </head>
 <body>
@@ -40,28 +52,73 @@
         
     </header>
 
-    <div class="form-group">
-        <input type="text" id="titleInput" placeholder="Назва завдання" required>
-        <input type="text" id="descInput" placeholder="Опис (необов'язково)">
-        <button class="add-btn" onclick="addTask()">Додати завдання</button>
+    
+    <div id="authSection">
+        <div class="tabs">
+            <button id="loginTab" class="tab-btn active" onclick="switchMode('login')">Вхід</button>
+            <button id="registerTab" class="tab-btn" onclick="switchMode('register')">Реєстрація</button>
+        </div>
+
+        <div id="authError" class="error-msg"></div>
+
+        <form class="form-group" onsubmit="handleAuth(event)">
+            <input type="text" id="usernameInput" placeholder="Логін (мінімум 3 символи)" required minlength="3">
+            <input type="password" id="passwordInput" placeholder="Пароль (мінімум 4 символи)" required minlength="4">
+            <button type="submit" id="authSubmitBtn" class="primary-btn">Увійти</button>
+        </form>
     </div>
 
-    <ul id="taskList" class="task-list"></ul>
+   
+    <div id="appSection" class="hidden">
+        <div class="user-bar">
+            <span>👤 Користувач: <strong id="currentUsername"></strong></span>
+            <button class="logout-btn" onclick="logout()">Вийти</button>
+        </div>
 
-    <div class="links">
-        
-        
+        <form class="form-group" onsubmit="addTask(event)">
+            <input type="text" id="titleInput" placeholder="Назва завдання" required>
+            <input type="text" id="descInput" placeholder="Опис (необов'язково)">
+            <button type="submit" class="primary-btn">Додати завдання</button>
+        </form>
+
+        <ul id="taskList" class="task-list"></ul>
     </div>
+
+    
 </div>
 
 <script>
+    let authMode = 'login';
+
+    function getToken() {
+        return localStorage.getItem('token');
+    }
+
+    function switchMode(mode) {
+        authMode = mode;
+        document.getElementById('loginTab').classList.toggle('active', mode === 'login');
+        document.getElementById('registerTab').classList.toggle('active', mode === 'register');
+        document.getElementById('authSubmitBtn').textContent = mode === 'login' ? 'Увійти' : 'Зареєструватися';
+        hideError();
+    }
+
+    function showError(msg) {
+        const el = document.getElementById('authError');
+        el.textContent = msg;
+        el.style.display = 'block';
+    }
+
+    function hideError() {
+        document.getElementById('authError').style.display = 'none';
+    }
+
     async function checkHealth() {
         const badge = document.getElementById('healthStatus');
         try {
             const res = await fetch('/api/health');
             const data = await res.json();
             if (res.ok && data.status === 'healthy') {
-                badge.textContent = 'API & DB: Online';
+                badge.textContent = `API & DB: Online (${data.version})`;
                 badge.classList.remove('error');
             } else {
                 throw new Error();
@@ -72,14 +129,79 @@
         }
     }
 
+    async function handleAuth(e) {
+        e.preventDefault();
+        hideError();
+        const username = document.getElementById('usernameInput').value;
+        const password = document.getElementById('passwordInput').value;
+        const url = authMode === 'login' ? '/api/auth/login' : '/api/auth/register';
+
+        try {
+            const res = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username, password })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                showError(data.detail || 'Помилка авторизації');
+                return;
+            }
+            localStorage.setItem('token', data.access_token);
+            document.getElementById('passwordInput').value = '';
+            await initSession();
+        } catch {
+            showError('Не вдалося з’єднатися з сервером');
+        }
+    }
+
+    async function initSession() {
+        const token = getToken();
+        if (!token) {
+            showAuth();
+            return;
+        }
+        try {
+            const res = await fetch('/api/auth/me', {
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+            if (!res.ok) {
+                logout();
+                return;
+            }
+            const user = await res.json();
+            document.getElementById('currentUsername').textContent = user.username;
+            document.getElementById('authSection').classList.add('hidden');
+            document.getElementById('appSection').classList.remove('hidden');
+            loadTasks();
+        } catch {
+            showAuth();
+        }
+    }
+
+    function showAuth() {
+        document.getElementById('appSection').classList.add('hidden');
+        document.getElementById('authSection').classList.remove('hidden');
+        document.getElementById('taskList').innerHTML = '';
+    }
+
+    function logout() {
+        localStorage.removeItem('token');
+        showAuth();
+    }
+
     async function loadTasks() {
-        const res = await fetch('/api/tasks');
+        const res = await fetch('/api/tasks', {
+            headers: { 'Authorization': `Bearer ${getToken()}` }
+        });
+        if (res.status === 401) return logout();
+
         const tasks = await res.json();
         const list = document.getElementById('taskList');
         list.innerHTML = '';
 
         if (tasks.length === 0) {
-            list.innerHTML = '<p style="text-align:center; color:#94a3b8;">Список завдань порожній</p>';
+            list.innerHTML = '<p style="text-align:center; color:#94a3b8;">У вас ще немає завдань</p>';
             return;
         }
 
@@ -102,16 +224,21 @@
         });
     }
 
-    async function addTask() {
+    async function addTask(e) {
+        e.preventDefault();
         const titleInput = document.getElementById('titleInput');
         const descInput = document.getElementById('descInput');
-        if (!titleInput.value.trim()) return alert('Введіть назву завдання!');
+        if (!titleInput.value.trim()) return;
 
-        await fetch('/api/tasks', {
+        const res = await fetch('/api/tasks', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${getToken()}`
+            },
             body: JSON.stringify({ title: titleInput.value, description: descInput.value })
         });
+        if (res.status === 401) return logout();
 
         titleInput.value = '';
         descInput.value = '';
@@ -119,16 +246,24 @@
     }
 
     async function toggleTask(id, completed) {
-        await fetch(`/api/tasks/${id}`, {
+        const res = await fetch(`/api/tasks/${id}`, {
             method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${getToken()}`
+            },
             body: JSON.stringify({ completed })
         });
+        if (res.status === 401) return logout();
         loadTasks();
     }
 
     async function deleteTask(id) {
-        await fetch(`/api/tasks/${id}`, { method: 'DELETE' });
+        const res = await fetch(`/api/tasks/${id}`, {
+            method: 'DELETE',
+            headers: { 'Authorization': `Bearer ${getToken()}` }
+        });
+        if (res.status === 401) return logout();
         loadTasks();
     }
 
@@ -139,7 +274,7 @@
     }
 
     checkHealth();
-    loadTasks();
+    initSession();
 </script>
 </body>
 </html>

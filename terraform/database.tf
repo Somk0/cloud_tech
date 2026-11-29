@@ -1,7 +1,7 @@
 resource "random_password" "db_password" {
   length           = 24
   special          = true
-  override_special = "_-" # Без спецсимволів, що ламають URI (@, /, :, ?)
+  override_special = "_-" 
 }
 
 resource "azurerm_private_dns_zone" "postgres" {

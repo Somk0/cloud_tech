@@ -7,7 +7,7 @@ variable "prefix" {
 variable "location" {
   description = "Регіон Azure"
   type        = string
-  default     = "polandcentral" # або westeurope / germanywestcentral
+  default     = "polandcentral" 
 }
 
 variable "github_repo" {

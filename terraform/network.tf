@@ -54,7 +54,7 @@ resource "azurerm_subnet" "appgw" {
   address_prefixes     = ["10.0.3.0/24"]
 }
 
-# NSG для бази даних: доступ ЛИШЕ від підмережі застосунку (snet-aca) на порт 5432
+
 resource "azurerm_network_security_group" "db_nsg" {
   name                = "${var.prefix}-db-nsg"
   location            = azurerm_resource_group.rg.location
@@ -72,7 +72,6 @@ resource "azurerm_network_security_group" "db_nsg" {
     destination_address_prefix = "*"
   }
 
-  # Перекриваємо дефолтне правило AllowVnetInBound, щоб ніхто інший у VNet не мав доступу до БД
   security_rule {
     name                       = "DenyAllOtherInbound"
     priority                   = 4000

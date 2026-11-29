@@ -1,0 +1,7 @@
+.git
+.github
+terraform
+venv
+__pycache__
+*.db
+.env

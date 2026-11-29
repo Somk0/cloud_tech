@@ -1,14 +1,21 @@
+import hashlib
+import hmac
 import os
+import secrets
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import jwt
 import psycopg2
-from psycopg2.extras import RealDictCursor
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from psycopg2.extras import RealDictCursor
 from pydantic import BaseModel
 
-app = FastAPI(title="Cloud Demo REST API", version="1.0.0")
+app = FastAPI(title="Cloud Demo REST API", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -19,7 +26,12 @@ app.add_middleware(
 
 BASE_DIR = Path(__file__).resolve().parent
 DATABASE_URL = os.getenv("DATABASE_URL")
-APP_VERSION = os.getenv("APP_VERSION", "v1.0")
+JWT_SECRET = os.getenv("JWT_SECRET", "dev-jwt-secret-change-in-production")
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRE_HOURS = 24
+APP_VERSION = os.getenv("APP_VERSION", "v2.0")
+
+security = HTTPBearer()
 
 
 def get_db():
@@ -34,12 +46,26 @@ def init_db():
             with get_db() as conn:
                 with conn.cursor() as cur:
                     cur.execute("""
+                        CREATE TABLE IF NOT EXISTS users (
+                            id SERIAL PRIMARY KEY,
+                            username TEXT UNIQUE NOT NULL,
+                            password_hash TEXT NOT NULL,
+                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        )
+                    """)
+                    cur.execute("""
                         CREATE TABLE IF NOT EXISTS tasks (
                             id SERIAL PRIMARY KEY,
+                            user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
                             title TEXT NOT NULL,
                             description TEXT DEFAULT '',
                             completed BOOLEAN NOT NULL DEFAULT FALSE
                         )
+                    """)
+                    # На випадок, якщо таблиця tasks вже існувала без user_id
+                    cur.execute("""
+                        ALTER TABLE tasks
+                        ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE CASCADE
                     """)
                 conn.commit()
             return
@@ -52,6 +78,62 @@ def init_db():
 init_db()
 
 
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
+    return f"{salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt, hash_hex = stored_hash.split("$", 1)
+    except ValueError:
+        return False
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
+    return hmac.compare_digest(dk.hex(), hash_hex)
+
+
+def create_access_token(user_id: int, username: str) -> str:
+    payload = {
+        "sub": str(user_id),
+        "username": username,
+        "exp": datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRE_HOURS),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    token = credentials.credentials
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        user_id = int(payload["sub"])
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError, KeyError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Недійсний або протермінований токен",
+        )
+
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, username FROM users WHERE id = %s", (user_id,))
+            user = cur.fetchone()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Користувача не знайдено",
+        )
+    return user
+
+
+
+
+class UserAuth(BaseModel):
+    username: str
+    password: str
+
+
 class TaskCreate(BaseModel):
     title: str
     description: str = ""
@@ -59,6 +141,8 @@ class TaskCreate(BaseModel):
 
 class TaskUpdate(BaseModel):
     completed: bool
+
+
 
 
 @app.get("/", include_in_schema=False)
@@ -77,23 +161,82 @@ def health_check():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/tasks", tags=["Tasks"])
-def get_tasks():
+
+
+@app.post("/api/auth/register", status_code=201, tags=["Auth"])
+def register(data: UserAuth):
+    username = data.username.strip()
+    if len(username) < 3:
+        raise HTTPException(status_code=400, detail="Логін має містити мінімум 3 символи")
+    if len(data.password) < 4:
+        raise HTTPException(status_code=400, detail="Пароль має містити мінімум 4 символи")
+
+    pw_hash = hash_password(data.password)
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO users (username, password_hash) VALUES (%s, %s) RETURNING id, username",
+                    (username, pw_hash),
+                )
+                user = cur.fetchone()
+            conn.commit()
+    except psycopg2.IntegrityError:
+        raise HTTPException(status_code=409, detail="Користувач із таким логіном уже існує")
+
+    token = create_access_token(user["id"], user["username"])
+    return {"access_token": token, "token_type": "bearer", "username": user["username"]}
+
+
+@app.post("/api/auth/login", tags=["Auth"])
+def login(data: UserAuth):
+    username = data.username.strip()
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, title, description, completed FROM tasks ORDER BY id DESC")
+            cur.execute(
+                "SELECT id, username, password_hash FROM users WHERE username = %s",
+                (username,),
+            )
+            user = cur.fetchone()
+
+    if not user or not verify_password(data.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Невірний логін або пароль")
+
+    token = create_access_token(user["id"], user["username"])
+    return {"access_token": token, "token_type": "bearer", "username": user["username"]}
+
+
+@app.get("/api/auth/me", tags=["Auth"])
+def get_me(current_user=Depends(get_current_user)):
+    return current_user
+
+
+
+
+@app.get("/api/tasks", tags=["Tasks"])
+def get_tasks(current_user=Depends(get_current_user)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, title, description, completed FROM tasks WHERE user_id = %s ORDER BY id DESC",
+                (current_user["id"],),
+            )
             return cur.fetchall()
 
 
 @app.post("/api/tasks", status_code=201, tags=["Tasks"])
-def create_task(task: TaskCreate):
+def create_task(task: TaskCreate, current_user=Depends(get_current_user)):
     if not task.title.strip():
         raise HTTPException(status_code=400, detail="Назва не може бути порожньою")
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO tasks (title, description, completed) VALUES (%s, %s, %s) RETURNING id, title, description, completed",
-                (task.title.strip(), task.description.strip(), False),
+                """
+                INSERT INTO tasks (user_id, title, description, completed)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id, title, description, completed
+                """,
+                (current_user["id"], task.title.strip(), task.description.strip(), False),
             )
             new_task = cur.fetchone()
         conn.commit()
@@ -101,12 +244,16 @@ def create_task(task: TaskCreate):
 
 
 @app.put("/api/tasks/{task_id}", tags=["Tasks"])
-def update_task(task_id: int, task: TaskUpdate):
+def update_task(task_id: int, task: TaskUpdate, current_user=Depends(get_current_user)):
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE tasks SET completed = %s WHERE id = %s RETURNING id, completed",
-                (task.completed, task_id),
+                """
+                UPDATE tasks SET completed = %s
+                WHERE id = %s AND user_id = %s
+                RETURNING id, completed
+                """,
+                (task.completed, task_id, current_user["id"]),
             )
             updated = cur.fetchone()
         conn.commit()
@@ -116,10 +263,13 @@ def update_task(task_id: int, task: TaskUpdate):
 
 
 @app.delete("/api/tasks/{task_id}", tags=["Tasks"])
-def delete_task(task_id: int):
+def delete_task(task_id: int, current_user=Depends(get_current_user)):
     with get_db() as conn:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM tasks WHERE id = %s", (task_id,))
+            cur.execute(
+                "DELETE FROM tasks WHERE id = %s AND user_id = %s",
+                (task_id, current_user["id"]),
+            )
             deleted_count = cur.rowcount
         conn.commit()
         if deleted_count == 0:
