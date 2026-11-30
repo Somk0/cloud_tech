@@ -13,7 +13,7 @@ permissions:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    environment: Github actions azure
+    environment: claud_tech
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
