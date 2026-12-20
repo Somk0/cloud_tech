@@ -1,20 +1,22 @@
 import hashlib
 import hmac
+import json
 import os
 import secrets
+import threading
 import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import jwt
 import psycopg2
-import threading
-import json
 import redis
-from contextlib import contextmanager
-from fastapi import Depends, FastAPI, HTTPException, status
+from azure.servicebus import ServiceBusClient, ServiceBusMessage
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg2.extras import RealDictCursor
 from pydantic import BaseModel
@@ -36,14 +38,31 @@ JWT_EXPIRE_HOURS = 24
 APP_VERSION = os.getenv("APP_VERSION", "v2.0")
 DB_MAX_CONNECTIONS = int(os.getenv("DB_MAX_CONNECTIONS", "5"))
 db_slots = threading.BoundedSemaphore(DB_MAX_CONNECTIONS)
+
 REDIS_URL = os.getenv("REDIS_URL", "")
 CACHE_ENABLED = os.getenv("CACHE_ENABLED", "false").lower() == "true"
 CACHE_TTL = int(os.getenv("CACHE_TTL", "45"))
+IDEMPOTENCY_TTL = 24 * 60 * 60
 
+SB_CONN = os.getenv("SERVICEBUS_CONNECTION_STRING", "")
+SB_QUEUE = os.getenv("SERVICEBUS_QUEUE_NAME", "tasks-queue")
+
+security = HTTPBearer()
+
+redis_client = None
+if REDIS_URL:
+    redis_client = redis.Redis.from_url(
+        REDIS_URL,
+        decode_responses=True,
+        socket_connect_timeout=1,
+        socket_timeout=1,
+    )
+
+sb_client = ServiceBusClient.from_connection_string(SB_CONN) if SB_CONN else None
 
 
 def cache_get(key: str):
-    if not redis_client:
+    if not CACHE_ENABLED or not redis_client:
         return None
     try:
         raw = redis_client.get(key)
@@ -57,23 +76,13 @@ def cache_get(key: str):
 
 
 def cache_set(key: str, value, ttl: int = CACHE_TTL):
-    if not redis_client:
+    if not CACHE_ENABLED or not redis_client:
         return
     try:
         redis_client.setex(key, ttl, json.dumps(value))
     except Exception as e:
         print(f"CACHE_ERROR op=set err={e}", flush=True)
 
-security = HTTPBearer()
-
-redis_client = None
-if CACHE_ENABLED and REDIS_URL:
-    redis_client = redis.Redis.from_url(
-        REDIS_URL,
-        decode_responses=True,
-        socket_connect_timeout=1,
-        socket_timeout=1,
-    )
 
 @contextmanager
 def get_db():
@@ -85,7 +94,9 @@ def get_db():
         finally:
             conn.close()
 
+
 def init_db():
+    last_error = None
     for attempt in range(10):
         try:
             with get_db() as conn:
@@ -104,13 +115,17 @@ def init_db():
                             user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
                             title TEXT NOT NULL,
                             description TEXT DEFAULT '',
-                            completed BOOLEAN NOT NULL DEFAULT FALSE
+                            completed BOOLEAN NOT NULL DEFAULT FALSE,
+                            job_id TEXT UNIQUE
                         )
                     """)
-                    # На випадок, якщо таблиця tasks вже існувала без user_id
                     cur.execute("""
                         ALTER TABLE tasks
                         ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE CASCADE
+                    """)
+                    cur.execute("""
+                        ALTER TABLE tasks
+                        ADD COLUMN IF NOT EXISTS job_id TEXT UNIQUE
                     """)
                 conn.commit()
             return
@@ -120,9 +135,8 @@ def init_db():
             time.sleep(2)
     raise RuntimeError(f"Could not connect to database: {last_error}")
 
+
 init_db()
-
-
 
 
 def hash_password(password: str) -> str:
@@ -172,8 +186,6 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
     return user
 
 
-
-
 class UserAuth(BaseModel):
     username: str
     password: str
@@ -186,8 +198,6 @@ class TaskCreate(BaseModel):
 
 class TaskUpdate(BaseModel):
     completed: bool
-
-
 
 
 @app.get("/", include_in_schema=False)
@@ -206,6 +216,22 @@ def health_check():
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.get("/api/cache/stats", tags=["System"])
+def cache_stats():
+    if not CACHE_ENABLED or not redis_client:
+        return {"enabled": False}
+    info = redis_client.info("stats")
+    hits = info.get("keyspace_hits", 0)
+    misses = info.get("keyspace_misses", 0)
+    total = hits + misses
+    hit_rate = round((hits / total) * 100, 2) if total > 0 else 0.0
+    return {
+        "enabled": True,
+        "ttl_seconds": CACHE_TTL,
+        "hits": hits,
+        "misses": misses,
+        "hit_rate_percent": hit_rate,
+    }
 
 
 @app.post("/api/auth/register", status_code=201, tags=["Auth"])
@@ -256,8 +282,6 @@ def get_me(current_user=Depends(get_current_user)):
     return current_user
 
 
-
-
 @app.get("/api/tasks", tags=["Tasks"])
 def get_tasks(current_user=Depends(get_current_user)):
     cache_key = f"tasks:user:{current_user['id']}"
@@ -271,38 +295,142 @@ def get_tasks(current_user=Depends(get_current_user)):
                 "SELECT id, title, description, completed FROM tasks WHERE user_id = %s ORDER BY id DESC",
                 (current_user["id"],),
             )
-            tasks = cur.fetchall()
+            tasks = [dict(row) for row in cur.fetchall()]
 
     cache_set(cache_key, tasks)
     return tasks
 
+
 @app.get("/api/tasks/{task_id}", tags=["Tasks"])
 def get_task(task_id: int, current_user=Depends(get_current_user)):
     with get_db() as conn, conn.cursor() as cur:
-        cur.execute("SELECT id, title, description, completed FROM tasks WHERE id=%s AND user_id=%s",
-                    (task_id, current_user["id"]))
+        cur.execute(
+            "SELECT id, title, description, completed FROM tasks WHERE id=%s AND user_id=%s",
+            (task_id, current_user["id"]),
+        )
         task = cur.fetchone()
     if not task:
         raise HTTPException(404, "Завдання не знайдено")
     return task
 
+
 @app.post("/api/tasks", status_code=201, tags=["Tasks"])
-def create_task(task: TaskCreate, current_user=Depends(get_current_user)):
+def create_task(
+    task: TaskCreate,
+    current_user=Depends(get_current_user),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
     if not task.title.strip():
         raise HTTPException(status_code=400, detail="Назва не може бути порожньою")
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO tasks (user_id, title, description, completed)
-                VALUES (%s, %s, %s, %s)
-                RETURNING id, title, description, completed
-                """,
-                (current_user["id"], task.title.strip(), task.description.strip(), False),
+
+    cache_key = None
+    lock_key = None
+    if idempotency_key and redis_client:
+        cache_key = f"idemp:sync:{current_user['id']}:{idempotency_key}"
+        lock_key = f"{cache_key}:lock"
+
+        saved = redis_client.get(cache_key)
+        if saved:
+            data = json.loads(saved)
+            return JSONResponse(status_code=data["status_code"], content=data["body"])
+
+        if not redis_client.set(lock_key, "1", nx=True, ex=30):
+            raise HTTPException(status_code=409, detail="Запит із цим Idempotency-Key уже виконується")
+
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO tasks (user_id, title, description, completed)
+                    VALUES (%s, %s, %s, %s)
+                    RETURNING id, title, description, completed
+                    """,
+                    (current_user["id"], task.title.strip(), task.description.strip(), False),
+                )
+                new_task = dict(cur.fetchone())
+            conn.commit()
+
+        if cache_key and redis_client:
+            redis_client.setex(
+                cache_key,
+                IDEMPOTENCY_TTL,
+                json.dumps({"status_code": 201, "body": new_task}),
             )
-            new_task = cur.fetchone()
-        conn.commit()
         return new_task
+    finally:
+        if lock_key and redis_client:
+            redis_client.delete(lock_key)
+
+
+@app.post("/api/tasks/async", status_code=202, tags=["Tasks"])
+def create_task_async(
+    task: TaskCreate,
+    current_user=Depends(get_current_user),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    if not task.title.strip():
+        raise HTTPException(status_code=400, detail="Назва не може бути порожньою")
+    if not sb_client:
+        raise HTTPException(status_code=503, detail="Черга повідомлень не налаштована")
+
+    cache_key = None
+    lock_key = None
+    if idempotency_key and redis_client:
+        cache_key = f"idemp:async:{current_user['id']}:{idempotency_key}"
+        lock_key = f"{cache_key}:lock"
+
+        saved = redis_client.get(cache_key)
+        if saved:
+            data = json.loads(saved)
+            return JSONResponse(status_code=data["status_code"], content=data["body"])
+
+        if not redis_client.set(lock_key, "1", nx=True, ex=30):
+            raise HTTPException(status_code=409, detail="Запит із цим Idempotency-Key уже виконується")
+
+    try:
+        job_id = str(uuid.uuid4())
+        payload = {
+            "job_id": job_id,
+            "user_id": current_user["id"],
+            "title": task.title.strip(),
+            "description": task.description.strip(),
+        }
+
+        if redis_client:
+            redis_client.setex(
+                f"job:{job_id}",
+                3600,
+                json.dumps({"job_id": job_id, "user_id": current_user["id"], "status": "queued"}),
+            )
+
+        with sb_client.get_queue_sender(queue_name=SB_QUEUE) as sender:
+            sender.send_messages(ServiceBusMessage(json.dumps(payload)))
+
+        resp_body = {"job_id": job_id, "status": "queued"}
+        if cache_key and redis_client:
+            redis_client.setex(
+                cache_key,
+                IDEMPOTENCY_TTL,
+                json.dumps({"status_code": 202, "body": resp_body}),
+            )
+        return resp_body
+    finally:
+        if lock_key and redis_client:
+            redis_client.delete(lock_key)
+
+
+@app.get("/api/jobs/{job_id}", tags=["Tasks"])
+def get_job_status(job_id: str, current_user=Depends(get_current_user)):
+    if not redis_client:
+        raise HTTPException(status_code=503, detail="Redis недоступний")
+    raw = redis_client.get(f"job:{job_id}")
+    if not raw:
+        raise HTTPException(status_code=404, detail="Задачу не знайдено")
+    job = json.loads(raw)
+    if job.get("user_id") != current_user["id"]:
+        raise HTTPException(status_code=404, detail="Задачу не знайдено")
+    return {"job_id": job["job_id"], "status": job["status"], "task_id": job.get("task_id")}
 
 
 @app.put("/api/tasks/{task_id}", tags=["Tasks"])
@@ -337,21 +465,3 @@ def delete_task(task_id: int, current_user=Depends(get_current_user)):
         if deleted_count == 0:
             raise HTTPException(status_code=404, detail="Завдання не знайдено")
         return {"message": "Завдання видалено"}
-
-
-@app.get("/api/cache/stats", tags=["System"])
-def cache_stats():
-    if not redis_client:
-        return {"enabled": False}
-    info = redis_client.info("stats")
-    hits = info.get("keyspace_hits", 0)
-    misses = info.get("keyspace_misses", 0)
-    total = hits + misses
-    hit_rate = round((hits / total) * 100, 2) if total > 0 else 0.0
-    return {
-        "enabled": True,
-        "ttl_seconds": CACHE_TTL,
-        "hits": hits,
-        "misses": misses,
-        "hit_rate_percent": hit_rate,
-    }
