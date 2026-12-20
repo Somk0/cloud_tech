@@ -32,6 +32,9 @@ JWT_SECRET = os.getenv("JWT_SECRET", "dev-jwt-secret-change-in-production")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 24
 APP_VERSION = os.getenv("APP_VERSION", "v2.0")
+DB_MAX_CONNECTIONS = int(os.getenv("DB_MAX_CONNECTIONS", "5"))
+db_slots = threading.BoundedSemaphore(DB_MAX_CONNECTIONS)
+
 
 security = HTTPBearer()
 
@@ -77,9 +80,9 @@ def init_db():
             return
         except Exception as e:
             print(f"Waiting for database (attempt {attempt + 1}/10): {e}")
+            last_error = e
             time.sleep(2)
-    raise RuntimeError("Could not connect to database")
-
+    raise RuntimeError(f"Could not connect to database: {last_error}")
 
 init_db()
 
