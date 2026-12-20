@@ -28,8 +28,8 @@
 - **Misses:** `<...>`
 - **Cache Hit Rate:** **`<...> %`**
 
-![Графік Cache hits / misses](screenshots/dashboard-cache.png)
-![Навантаження на PostgreSQL](screenshots/db-cpu-cache.png)
+![Графік Cache hits / misses](dashboard-cache.png)
+![Навантаження на PostgreSQL](db-cpu-cache.png)
 
 ## 3. Актуальність даних після запису
 
