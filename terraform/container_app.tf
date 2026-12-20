@@ -22,6 +22,10 @@ resource "azurerm_role_assignment" "current_user_acr_push" {
 
 
 resource "null_resource" "initial_image_build" {
+
+  triggers = {
+    acr_id = azurerm_container_registry.acr.id
+  }
   provisioner "local-exec" {
     command     = "sleep 20 && az acr login --name ${azurerm_container_registry.acr.name} && docker build -t ${azurerm_container_registry.acr.login_server}/cloud-demo:init .. && docker push ${azurerm_container_registry.acr.login_server}/cloud-demo:init"
     working_dir = path.module
@@ -104,8 +108,17 @@ resource "azurerm_container_app" "app" {
   }
 
   template {
-    min_replicas = 0
-    max_replicas = 1
+    min_replicas = 1
+    max_replicas = 3
+
+    custom_scale_rule {
+      name = "cpu-rule"
+      custom_rule_type = "cpu"
+        metadata = {
+          type  = "Utilization"
+          value = "60"
+        }
+    }
 
     container {
       name   = "cloud-demo"
@@ -116,6 +129,11 @@ resource "azurerm_container_app" "app" {
       env {
         name        = "DATABASE_URL"
         secret_name = "database-url"
+      }
+
+      env {
+        name        = "JWT_SECRET"
+        secret_name = "jwt-secret"
       }
     }
   }

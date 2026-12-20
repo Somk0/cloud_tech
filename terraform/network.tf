@@ -28,7 +28,7 @@ resource "azurerm_subnet" "aca" {
   }
 }
 
-# Приватна підмережа для PostgreSQL 
+
 resource "azurerm_subnet" "db" {
   name                 = "snet-db"
   resource_group_name  = azurerm_resource_group.rg.name
@@ -46,7 +46,7 @@ resource "azurerm_subnet" "db" {
   }
 }
 
-#Підмережа для Application Gateway
+
 resource "azurerm_subnet" "appgw" {
   name                 = "snet-appgw"
   resource_group_name  = azurerm_resource_group.rg.name

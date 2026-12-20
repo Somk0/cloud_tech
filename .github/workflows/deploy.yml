@@ -9,7 +9,6 @@ permissions:
   id-token: write 
   contents: read
 
-
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -17,6 +16,16 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Debug secret format
+        env:
+          CID: ${{ secrets.AZURE_CLIENT_ID }}
+          TID: ${{ secrets.AZURE_TENANT_ID }}
+          SID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          echo "CLIENT_ID length: ${#CID} (expected 36)"
+          echo "TENANT_ID length: ${#TID} (expected 36)"
+          echo "SUBSCRIPTION_ID length: ${#SID} (expected 36)"
 
       - name: Azure Login via OIDC
         uses: azure/login@v2

@@ -8,6 +8,8 @@ from pathlib import Path
 
 import jwt
 import psycopg2
+import threading
+from contextlib import contextmanager
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -34,11 +36,15 @@ APP_VERSION = os.getenv("APP_VERSION", "v2.0")
 security = HTTPBearer()
 
 
+@contextmanager
 def get_db():
-    if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL environment variable is not set")
-    return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
-
+    with db_slots:
+        conn = psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
 def init_db():
     for attempt in range(10):
@@ -223,6 +229,15 @@ def get_tasks(current_user=Depends(get_current_user)):
             )
             return cur.fetchall()
 
+@app.get("/api/tasks/{task_id}", tags=["Tasks"])
+def get_task(task_id: int, current_user=Depends(get_current_user)):
+    with get_db() as conn, conn.cursor() as cur:
+        cur.execute("SELECT id, title, description, completed FROM tasks WHERE id=%s AND user_id=%s",
+                    (task_id, current_user["id"]))
+        task = cur.fetchone()
+    if not task:
+        raise HTTPException(404, "Завдання не знайдено")
+    return task
 
 @app.post("/api/tasks", status_code=201, tags=["Tasks"])
 def create_task(task: TaskCreate, current_user=Depends(get_current_user)):

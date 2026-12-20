@@ -14,7 +14,7 @@ resource "azurerm_federated_identity_credential" "github_main" {
   audience            = ["api://AzureADTokenExchange"]
   issuer              = "https://token.actions.githubusercontent.com"
   parent_id           = azurerm_user_assigned_identity.github_oidc[0].id
-  subject             = "repo:${var.github_repo}:ref:refs/heads/main"
+  subject = "repo:Somk0@181601062/cloud_tech@1460549341:environment:claud_tech"
 }
 
 resource "azurerm_role_assignment" "github_acr_push" {

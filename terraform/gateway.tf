@@ -1,4 +1,3 @@
-# Private DNS Zone, щоб Application Gateway міг резолвити внутрішній FQDN Container App
 resource "azurerm_private_dns_zone" "aca" {
   name                = azurerm_container_app_environment.env.default_domain
   resource_group_name = azurerm_resource_group.rg.name

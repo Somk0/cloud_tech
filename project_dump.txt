@@ -1,0 +1,1124 @@
+
+===== .dockerignore =====
+.git
+.github
+terraform
+venv
+__pycache__
+*.db
+.env
+===== .gitignore =====
+venv/
+__pycache__/
+*.pyc
+*.db
+.env
+
+**/.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl
+
+===== Dockerfile =====
+FROM python:3.11-slim
+
+RUN useradd -m -u 1000 appuser
+
+WORKDIR /app
+
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+
+COPY . .
+RUN chown -R appuser:appuser /app
+
+
+USER appuser
+
+EXPOSE 8000
+
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+===== compose.yaml =====
+services:
+  db:
+    image: postgres:16.4-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: apppassword
+      POSTGRES_DB: clouddb
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U appuser -d clouddb"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://appuser:apppassword@db:5432/clouddb
+      JWT_SECRET: local-dev-secret-key
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+===== main.py =====
+import hashlib
+import hmac
+import os
+import secrets
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import jwt
+import psycopg2
+from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from psycopg2.extras import RealDictCursor
+from pydantic import BaseModel
+
+app = FastAPI(title="Cloud Demo REST API", version="2.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+DATABASE_URL = os.getenv("DATABASE_URL")
+JWT_SECRET = os.getenv("JWT_SECRET", "dev-jwt-secret-change-in-production")
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRE_HOURS = 24
+APP_VERSION = os.getenv("APP_VERSION", "v2.0")
+
+security = HTTPBearer()
+
+
+def get_db():
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL environment variable is not set")
+    return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+
+
+def init_db():
+    for attempt in range(10):
+        try:
+            with get_db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS users (
+                            id SERIAL PRIMARY KEY,
+                            username TEXT UNIQUE NOT NULL,
+                            password_hash TEXT NOT NULL,
+                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        )
+                    """)
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS tasks (
+                            id SERIAL PRIMARY KEY,
+                            user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                            title TEXT NOT NULL,
+                            description TEXT DEFAULT '',
+                            completed BOOLEAN NOT NULL DEFAULT FALSE
+                        )
+                    """)
+                    # На випадок, якщо таблиця tasks вже існувала без user_id
+                    cur.execute("""
+                        ALTER TABLE tasks
+                        ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE CASCADE
+                    """)
+                conn.commit()
+            return
+        except Exception as e:
+            print(f"Waiting for database (attempt {attempt + 1}/10): {e}")
+            time.sleep(2)
+    raise RuntimeError("Could not connect to database")
+
+
+init_db()
+
+
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
+    return f"{salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt, hash_hex = stored_hash.split("$", 1)
+    except ValueError:
+        return False
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000)
+    return hmac.compare_digest(dk.hex(), hash_hex)
+
+
+def create_access_token(user_id: int, username: str) -> str:
+    payload = {
+        "sub": str(user_id),
+        "username": username,
+        "exp": datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRE_HOURS),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    token = credentials.credentials
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        user_id = int(payload["sub"])
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError, KeyError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Недійсний або протермінований токен",
+        )
+
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, username FROM users WHERE id = %s", (user_id,))
+            user = cur.fetchone()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Користувача не знайдено",
+        )
+    return user
+
+
+
+
+class UserAuth(BaseModel):
+    username: str
+    password: str
+
+
+class TaskCreate(BaseModel):
+    title: str
+    description: str = ""
+
+
+class TaskUpdate(BaseModel):
+    completed: bool
+
+
+
+
+@app.get("/", include_in_schema=False)
+def read_root():
+    return FileResponse(BASE_DIR / "static" / "index.html")
+
+
+@app.get("/api/health", tags=["System"])
+def health_check():
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+        return {"status": "healthy", "database": "connected", "version": APP_VERSION}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+
+
+@app.post("/api/auth/register", status_code=201, tags=["Auth"])
+def register(data: UserAuth):
+    username = data.username.strip()
+    if len(username) < 3:
+        raise HTTPException(status_code=400, detail="Логін має містити мінімум 3 символи")
+    if len(data.password) < 4:
+        raise HTTPException(status_code=400, detail="Пароль має містити мінімум 4 символи")
+
+    pw_hash = hash_password(data.password)
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO users (username, password_hash) VALUES (%s, %s) RETURNING id, username",
+                    (username, pw_hash),
+                )
+                user = cur.fetchone()
+            conn.commit()
+    except psycopg2.IntegrityError:
+        raise HTTPException(status_code=409, detail="Користувач із таким логіном уже існує")
+
+    token = create_access_token(user["id"], user["username"])
+    return {"access_token": token, "token_type": "bearer", "username": user["username"]}
+
+
+@app.post("/api/auth/login", tags=["Auth"])
+def login(data: UserAuth):
+    username = data.username.strip()
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, username, password_hash FROM users WHERE username = %s",
+                (username,),
+            )
+            user = cur.fetchone()
+
+    if not user or not verify_password(data.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Невірний логін або пароль")
+
+    token = create_access_token(user["id"], user["username"])
+    return {"access_token": token, "token_type": "bearer", "username": user["username"]}
+
+
+@app.get("/api/auth/me", tags=["Auth"])
+def get_me(current_user=Depends(get_current_user)):
+    return current_user
+
+
+
+
+@app.get("/api/tasks", tags=["Tasks"])
+def get_tasks(current_user=Depends(get_current_user)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, title, description, completed FROM tasks WHERE user_id = %s ORDER BY id DESC",
+                (current_user["id"],),
+            )
+            return cur.fetchall()
+
+
+@app.post("/api/tasks", status_code=201, tags=["Tasks"])
+def create_task(task: TaskCreate, current_user=Depends(get_current_user)):
+    if not task.title.strip():
+        raise HTTPException(status_code=400, detail="Назва не може бути порожньою")
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO tasks (user_id, title, description, completed)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id, title, description, completed
+                """,
+                (current_user["id"], task.title.strip(), task.description.strip(), False),
+            )
+            new_task = cur.fetchone()
+        conn.commit()
+        return new_task
+
+
+@app.put("/api/tasks/{task_id}", tags=["Tasks"])
+def update_task(task_id: int, task: TaskUpdate, current_user=Depends(get_current_user)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE tasks SET completed = %s
+                WHERE id = %s AND user_id = %s
+                RETURNING id, completed
+                """,
+                (task.completed, task_id, current_user["id"]),
+            )
+            updated = cur.fetchone()
+        conn.commit()
+        if not updated:
+            raise HTTPException(status_code=404, detail="Завдання не знайдено")
+        return updated
+
+
+@app.delete("/api/tasks/{task_id}", tags=["Tasks"])
+def delete_task(task_id: int, current_user=Depends(get_current_user)):
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM tasks WHERE id = %s AND user_id = %s",
+                (task_id, current_user["id"]),
+            )
+            deleted_count = cur.rowcount
+        conn.commit()
+        if deleted_count == 0:
+            raise HTTPException(status_code=404, detail="Завдання не знайдено")
+        return {"message": "Завдання видалено"}
+===== requirements.txt =====
+fastapi==0.115.0
+uvicorn==0.30.6
+pydantic==2.9.2
+psycopg2-binary==2.9.9
+PyJWT==2.9.0
+===== static/index.html =====
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cloud Task Manager</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, sans-serif; }
+        body { background: #f0f4f8; color: #1e293b; padding: 40px 20px; }
+        .container { max-width: 650px; margin: 0 auto; background: #fff; padding: 30px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.08); }
+        header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; border-bottom: 1px solid #e2e8f0; padding-bottom: 15px; flex-wrap: wrap; gap: 10px; }
+        h1 { font-size: 22px; color: #0f172a; }
+        .status-badge { font-size: 12px; padding: 4px 10px; border-radius: 20px; background: #dcfce7; color: #166534; font-weight: 600; }
+        .status-badge.error { background: #fee2e2; color: #991b1b; }
+
+        .tabs { display: flex; gap: 10px; margin-bottom: 18px; }
+        .tab-btn { flex: 1; padding: 10px; border: 1px solid #cbd5e1; background: #f8fafc; border-radius: 8px; cursor: pointer; font-weight: 600; color: #475569; }
+        .tab-btn.active { background: #2563eb; color: #fff; border-color: #2563eb; }
+
+        .form-group { display: flex; flex-direction: column; gap: 10px; margin-bottom: 20px; }
+        input { padding: 10px 14px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 15px; }
+        input:focus { outline: none; border-color: #3b82f6; }
+        button.primary-btn { background: #2563eb; color: white; border: none; padding: 11px; border-radius: 8px; font-size: 15px; cursor: pointer; font-weight: 600; transition: 0.2s; }
+        button.primary-btn:hover { background: #1d4ed8; }
+
+        .error-msg { color: #b91c1c; background: #fee2e2; padding: 10px; border-radius: 8px; font-size: 14px; margin-bottom: 14px; display: none; }
+
+        .user-bar { display: flex; justify-content: space-between; align-items: center; background: #f8fafc; padding: 10px 14px; border-radius: 8px; margin-bottom: 20px; border: 1px solid #e2e8f0; }
+        .logout-btn { background: #e2e8f0; color: #334155; border: none; padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 600; }
+        .logout-btn:hover { background: #cbd5e1; }
+
+        .task-list { list-style: none; display: flex; flex-direction: column; gap: 10px; }
+        .task-item { display: flex; justify-content: space-between; align-items: center; padding: 14px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc; }
+        .task-item.done { opacity: 0.65; background: #f1f5f9; }
+        .task-item.done .task-title { text-decoration: line-through; }
+        .task-info { display: flex; flex-direction: column; gap: 4px; }
+        .task-title { font-weight: 600; font-size: 16px; }
+        .task-desc { font-size: 13px; color: #64748b; }
+        .actions { display: flex; gap: 8px; }
+        .btn-sm { padding: 6px 10px; border: none; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 500; }
+        .btn-toggle { background: #e0f2fe; color: #0369a1; }
+        .btn-delete { background: #fee2e2; color: #b91c1c; }
+        .links { margin-top: 24px; padding-top: 15px; border-top: 1px solid #e2e8f0; font-size: 13px; color: #64748b; display: flex; justify-content: space-between; }
+        .links a { color: #2563eb; text-decoration: none; }
+        .hidden { display: none; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <header>
+        <h1>☁️ Cloud Task Manager</h1>
+        
+    </header>
+
+    
+    <div id="authSection">
+        <div class="tabs">
+            <button id="loginTab" class="tab-btn active" onclick="switchMode('login')">Вхід</button>
+            <button id="registerTab" class="tab-btn" onclick="switchMode('register')">Реєстрація</button>
+        </div>
+
+        <div id="authError" class="error-msg"></div>
+
+        <form class="form-group" onsubmit="handleAuth(event)">
+            <input type="text" id="usernameInput" placeholder="Логін (мінімум 3 символи)" required minlength="3">
+            <input type="password" id="passwordInput" placeholder="Пароль (мінімум 4 символи)" required minlength="4">
+            <button type="submit" id="authSubmitBtn" class="primary-btn">Увійти</button>
+        </form>
+    </div>
+
+   
+    <div id="appSection" class="hidden">
+        <div class="user-bar">
+            <span>👤 Користувач: <strong id="currentUsername"></strong></span>
+            <button class="logout-btn" onclick="logout()">Вийти</button>
+        </div>
+
+        <form class="form-group" onsubmit="addTask(event)">
+            <input type="text" id="titleInput" placeholder="Назва завдання" required>
+            <input type="text" id="descInput" placeholder="Опис (необов'язково)">
+            <button type="submit" class="primary-btn">Додати завдання</button>
+        </form>
+
+        <ul id="taskList" class="task-list"></ul>
+    </div>
+
+    
+</div>
+
+<script>
+    let authMode = 'login';
+
+    function getToken() {
+        return localStorage.getItem('token');
+    }
+
+    function switchMode(mode) {
+        authMode = mode;
+        document.getElementById('loginTab').classList.toggle('active', mode === 'login');
+        document.getElementById('registerTab').classList.toggle('active', mode === 'register');
+        document.getElementById('authSubmitBtn').textContent = mode === 'login' ? 'Увійти' : 'Зареєструватися';
+        hideError();
+    }
+
+    function showError(msg) {
+        const el = document.getElementById('authError');
+        el.textContent = msg;
+        el.style.display = 'block';
+    }
+
+    function hideError() {
+        document.getElementById('authError').style.display = 'none';
+    }
+
+    async function checkHealth() {
+        const badge = document.getElementById('healthStatus');
+        try {
+            const res = await fetch('/api/health');
+            const data = await res.json();
+            if (res.ok && data.status === 'healthy') {
+                badge.textContent = `API & DB: Online (${data.version})`;
+                badge.classList.remove('error');
+            } else {
+                throw new Error();
+            }
+        } catch {
+            badge.textContent = 'API: Offline';
+            badge.classList.add('error');
+        }
+    }
+
+    async function handleAuth(e) {
+        e.preventDefault();
+        hideError();
+        const username = document.getElementById('usernameInput').value;
+        const password = document.getElementById('passwordInput').value;
+        const url = authMode === 'login' ? '/api/auth/login' : '/api/auth/register';
+
+        try {
+            const res = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username, password })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                showError(data.detail || 'Помилка авторизації');
+                return;
+            }
+            localStorage.setItem('token', data.access_token);
+            document.getElementById('passwordInput').value = '';
+            await initSession();
+        } catch {
+            showError('Не вдалося з’єднатися з сервером');
+        }
+    }
+
+    async function initSession() {
+        const token = getToken();
+        if (!token) {
+            showAuth();
+            return;
+        }
+        try {
+            const res = await fetch('/api/auth/me', {
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+            if (!res.ok) {
+                logout();
+                return;
+            }
+            const user = await res.json();
+            document.getElementById('currentUsername').textContent = user.username;
+            document.getElementById('authSection').classList.add('hidden');
+            document.getElementById('appSection').classList.remove('hidden');
+            loadTasks();
+        } catch {
+            showAuth();
+        }
+    }
+
+    function showAuth() {
+        document.getElementById('appSection').classList.add('hidden');
+        document.getElementById('authSection').classList.remove('hidden');
+        document.getElementById('taskList').innerHTML = '';
+    }
+
+    function logout() {
+        localStorage.removeItem('token');
+        showAuth();
+    }
+
+    async function loadTasks() {
+        const res = await fetch('/api/tasks', {
+            headers: { 'Authorization': `Bearer ${getToken()}` }
+        });
+        if (res.status === 401) return logout();
+
+        const tasks = await res.json();
+        const list = document.getElementById('taskList');
+        list.innerHTML = '';
+
+        if (tasks.length === 0) {
+            list.innerHTML = '<p style="text-align:center; color:#94a3b8;">У вас ще немає завдань</p>';
+            return;
+        }
+
+        tasks.forEach(task => {
+            const li = document.createElement('li');
+            li.className = `task-item ${task.completed ? 'done' : ''}`;
+            li.innerHTML = `
+                <div class="task-info">
+                    <span class="task-title">${escapeHtml(task.title)}</span>
+                    ${task.description ? `<span class="task-desc">${escapeHtml(task.description)}</span>` : ''}
+                </div>
+                <div class="actions">
+                    <button class="btn-sm btn-toggle" onclick="toggleTask(${task.id}, ${!task.completed})">
+                        ${task.completed ? 'Повернути' : 'Виконано'}
+                    </button>
+                    <button class="btn-sm btn-delete" onclick="deleteTask(${task.id})">Видалити</button>
+                </div>
+            `;
+            list.appendChild(li);
+        });
+    }
+
+    async function addTask(e) {
+        e.preventDefault();
+        const titleInput = document.getElementById('titleInput');
+        const descInput = document.getElementById('descInput');
+        if (!titleInput.value.trim()) return;
+
+        const res = await fetch('/api/tasks', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${getToken()}`
+            },
+            body: JSON.stringify({ title: titleInput.value, description: descInput.value })
+        });
+        if (res.status === 401) return logout();
+
+        titleInput.value = '';
+        descInput.value = '';
+        loadTasks();
+    }
+
+    async function toggleTask(id, completed) {
+        const res = await fetch(`/api/tasks/${id}`, {
+            method: 'PUT',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${getToken()}`
+            },
+            body: JSON.stringify({ completed })
+        });
+        if (res.status === 401) return logout();
+        loadTasks();
+    }
+
+    async function deleteTask(id) {
+        const res = await fetch(`/api/tasks/${id}`, {
+            method: 'DELETE',
+            headers: { 'Authorization': `Bearer ${getToken()}` }
+        });
+        if (res.status === 401) return logout();
+        loadTasks();
+    }
+
+    function escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
+    }
+
+    checkHealth();
+    initSession();
+</script>
+</body>
+</html>
+===== terraform/container_app.tf =====
+resource "random_string" "suffix" {
+  length  = 6
+  special = false
+  upper   = false
+}
+
+
+resource "azurerm_container_registry" "acr" {
+  name                = "${var.prefix}acr${random_string.suffix.result}"
+  resource_group_name = azurerm_resource_group.rg.name
+  location            = azurerm_resource_group.rg.location
+  sku                 = "Basic"
+  admin_enabled       = false
+}
+
+
+resource "azurerm_role_assignment" "current_user_acr_push" {
+  scope                = azurerm_container_registry.acr.id
+  role_definition_name = "AcrPush"
+  principal_id         = data.azurerm_client_config.current.object_id
+}
+
+
+resource "null_resource" "initial_image_build" {
+
+  triggers = {
+    acr_id = azurerm_container_registry.acr.id
+  }
+  provisioner "local-exec" {
+    command     = "sleep 20 && az acr login --name ${azurerm_container_registry.acr.name} && docker build -t ${azurerm_container_registry.acr.login_server}/cloud-demo:init .. && docker push ${azurerm_container_registry.acr.login_server}/cloud-demo:init"
+    working_dir = path.module
+  }
+
+  depends_on = [
+    azurerm_container_registry.acr,
+    azurerm_role_assignment.current_user_acr_push,
+  ]
+}
+
+
+resource "azurerm_user_assigned_identity" "aca_identity" {
+  name                = "${var.prefix}-aca-identity"
+  resource_group_name = azurerm_resource_group.rg.name
+  location            = azurerm_resource_group.rg.location
+}
+
+resource "azurerm_role_assignment" "acr_pull" {
+  scope                = azurerm_container_registry.acr.id
+  role_definition_name = "AcrPull"
+  principal_id         = azurerm_user_assigned_identity.aca_identity.principal_id
+}
+
+resource "azurerm_log_analytics_workspace" "logs" {
+  name                = "${var.prefix}-logs"
+  location            = azurerm_resource_group.rg.location
+  resource_group_name = azurerm_resource_group.rg.name
+  sku                 = "PerGB2018"
+  retention_in_days   = 30
+}
+
+
+resource "azurerm_container_app_environment" "env" {
+  name                           = "${var.prefix}-aca-env"
+  location                       = azurerm_resource_group.rg.location
+  resource_group_name            = azurerm_resource_group.rg.name
+  log_analytics_workspace_id     = azurerm_log_analytics_workspace.logs.id
+  infrastructure_subnet_id       = azurerm_subnet.aca.id
+  internal_load_balancer_enabled = true
+
+  workload_profile {
+    name                  = "Consumption"
+    workload_profile_type = "Consumption"
+  }
+}
+
+resource "random_password" "jwt_secret" {
+    length  = 32
+    special = false
+  }
+
+resource "azurerm_container_app" "app" {
+  name                         = "${var.prefix}-api"
+  container_app_environment_id = azurerm_container_app_environment.env.id
+  resource_group_name          = azurerm_resource_group.rg.name
+  revision_mode                = "Single"
+  workload_profile_name        = "Consumption"
+
+  identity {
+    type         = "UserAssigned"
+    identity_ids = [azurerm_user_assigned_identity.aca_identity.id]
+  }
+
+  registry {
+    server   = azurerm_container_registry.acr.login_server
+    identity = azurerm_user_assigned_identity.aca_identity.id
+  }
+
+  
+
+  secret {
+    name  = "jwt-secret"
+    value = random_password.jwt_secret.result
+  }
+
+  secret {
+    name  = "database-url"
+    value = "postgresql://${azurerm_postgresql_flexible_server.db.administrator_login}:${random_password.db_password.result}@${azurerm_postgresql_flexible_server.db.fqdn}:5432/${azurerm_postgresql_flexible_server_database.app_db.name}?sslmode=require"
+  }
+
+  template {
+    min_replicas = 0
+    max_replicas = 1
+
+    container {
+      name   = "cloud-demo"
+      image  = "${azurerm_container_registry.acr.login_server}/cloud-demo:init"
+      cpu    = 0.25
+      memory = "0.5Gi"
+
+      env {
+        name        = "DATABASE_URL"
+        secret_name = "database-url"
+      }
+    }
+  }
+
+  
+  ingress {
+    external_enabled           = true
+    target_port                = 8000
+    allow_insecure_connections = true
+
+    traffic_weight {
+      latest_revision = true
+      percentage      = 100
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [template[0].container[0].image]
+  }
+
+  depends_on = [
+    null_resource.initial_image_build,
+    azurerm_role_assignment.acr_pull,
+    azurerm_postgresql_flexible_server_database.app_db,
+  ]
+}
+
+
+===== terraform/database.tf =====
+resource "random_password" "db_password" {
+  length           = 24
+  special          = true
+  override_special = "_-" 
+}
+
+resource "azurerm_private_dns_zone" "postgres" {
+  name                = "${var.prefix}.postgres.database.azure.com"
+  resource_group_name = azurerm_resource_group.rg.name
+}
+
+resource "azurerm_private_dns_zone_virtual_network_link" "postgres_link" {
+  name                  = "postgres-vnet-link"
+  resource_group_name   = azurerm_resource_group.rg.name
+  private_dns_zone_name = azurerm_private_dns_zone.postgres.name
+  virtual_network_id    = azurerm_virtual_network.vnet.id
+}
+
+resource "azurerm_postgresql_flexible_server" "db" {
+  name                          = "${var.prefix}-pg-server"
+  resource_group_name           = azurerm_resource_group.rg.name
+  location                      = azurerm_resource_group.rg.location
+  version                       = "16"
+  delegated_subnet_id           = azurerm_subnet.db.id
+  private_dns_zone_id           = azurerm_private_dns_zone.postgres.id
+  public_network_access_enabled = false
+  administrator_login           = "pgadmin"
+  administrator_password        = random_password.db_password.result
+  zone                          = "1"
+  storage_mb                    = 32768
+  sku_name                      = "B_Standard_B1ms"
+
+  depends_on = [azurerm_private_dns_zone_virtual_network_link.postgres_link]
+}
+
+resource "azurerm_postgresql_flexible_server_database" "app_db" {
+  name      = "clouddb"
+  server_id = azurerm_postgresql_flexible_server.db.id
+  collation = "en_US.utf8"
+  charset   = "UTF8"
+}
+===== terraform/gateway.tf =====
+# Private DNS Zone, щоб Application Gateway міг резолвити внутрішній FQDN Container App
+resource "azurerm_private_dns_zone" "aca" {
+  name                = azurerm_container_app_environment.env.default_domain
+  resource_group_name = azurerm_resource_group.rg.name
+}
+
+resource "azurerm_private_dns_zone_virtual_network_link" "aca_link" {
+  name                  = "aca-vnet-link"
+  resource_group_name   = azurerm_resource_group.rg.name
+  private_dns_zone_name = azurerm_private_dns_zone.aca.name
+  virtual_network_id    = azurerm_virtual_network.vnet.id
+}
+
+resource "azurerm_private_dns_a_record" "aca_wildcard" {
+  name                = "*"
+  zone_name           = azurerm_private_dns_zone.aca.name
+  resource_group_name = azurerm_resource_group.rg.name
+  ttl                 = 300
+  records             = [azurerm_container_app_environment.env.static_ip_address]
+}
+
+
+resource "azurerm_public_ip" "appgw_pip" {
+  name                = "${var.prefix}-appgw-pip"
+  resource_group_name = azurerm_resource_group.rg.name
+  location            = azurerm_resource_group.rg.location
+  allocation_method   = "Static"
+  sku                 = "Standard"
+}
+
+resource "azurerm_application_gateway" "appgw" {
+  name                = "${var.prefix}-appgw"
+  resource_group_name = azurerm_resource_group.rg.name
+  location            = azurerm_resource_group.rg.location
+
+  sku {
+    name = "Standard_v2"
+    tier = "Standard_v2"
+  }
+
+  autoscale_configuration {
+    min_capacity = 0
+    max_capacity = 2
+  }
+
+  gateway_ip_configuration {
+    name      = "appgw-ip-config"
+    subnet_id = azurerm_subnet.appgw.id
+  }
+
+  frontend_port {
+    name = "http-port"
+    port = 80
+  }
+
+  frontend_ip_configuration {
+    name                 = "public-frontend-ip"
+    public_ip_address_id = azurerm_public_ip.appgw_pip.id
+  }
+
+  backend_address_pool {
+    name  = "aca-backend-pool"
+    fqdns = [azurerm_container_app.app.ingress[0].fqdn]
+  }
+
+  probe {
+    name                                      = "app-health-probe"
+    protocol                                  = "Http"
+    path                                      = "/api/health"
+    interval                                  = 30
+    timeout                                   = 10
+    unhealthy_threshold                       = 3
+    pick_host_name_from_backend_http_settings = true
+  }
+
+  backend_http_settings {
+    name                                = "app-http-settings"
+    cookie_based_affinity               = "Disabled"
+    port                                = 80
+    protocol                            = "Http"
+    request_timeout                     = 30
+    pick_host_name_from_backend_address = true
+    probe_name                          = "app-health-probe"
+  }
+
+  http_listener {
+    name                           = "http-listener"
+    frontend_ip_configuration_name = "public-frontend-ip"
+    frontend_port_name             = "http-port"
+    protocol                       = "Http"
+  }
+
+  request_routing_rule {
+    name                       = "routing-rule"
+    priority                   = 100
+    rule_type                  = "Basic"
+    http_listener_name         = "http-listener"
+    backend_address_pool_name  = "aca-backend-pool"
+    backend_http_settings_name = "app-http-settings"
+  }
+
+  depends_on = [azurerm_private_dns_a_record.aca_wildcard]
+}
+===== terraform/network.tf =====
+resource "azurerm_resource_group" "rg" {
+  name     = "${var.prefix}-rg"
+  location = var.location
+}
+
+resource "azurerm_virtual_network" "vnet" {
+  name                = "${var.prefix}-vnet"
+  location            = azurerm_resource_group.rg.location
+  resource_group_name = azurerm_resource_group.rg.name
+  address_space       = ["10.0.0.0/16"]
+}
+
+# Підмережа для Container Apps 
+resource "azurerm_subnet" "aca" {
+  name                 = "snet-aca"
+  resource_group_name  = azurerm_resource_group.rg.name
+  virtual_network_name = azurerm_virtual_network.vnet.name
+  address_prefixes     = ["10.0.0.0/23"]
+
+  delegation {
+    name = "aca-delegation"
+    service_delegation {
+      name = "Microsoft.App/environments"
+      actions = [
+        "Microsoft.Network/virtualNetworks/subnets/join/action",
+      ]
+    }
+  }
+}
+
+# Приватна підмережа для PostgreSQL 
+resource "azurerm_subnet" "db" {
+  name                 = "snet-db"
+  resource_group_name  = azurerm_resource_group.rg.name
+  virtual_network_name = azurerm_virtual_network.vnet.name
+  address_prefixes     = ["10.0.2.0/24"]
+
+  delegation {
+    name = "postgres-delegation"
+    service_delegation {
+      name = "Microsoft.DBforPostgreSQL/flexibleServers"
+      actions = [
+        "Microsoft.Network/virtualNetworks/subnets/join/action",
+      ]
+    }
+  }
+}
+
+#Підмережа для Application Gateway
+resource "azurerm_subnet" "appgw" {
+  name                 = "snet-appgw"
+  resource_group_name  = azurerm_resource_group.rg.name
+  virtual_network_name = azurerm_virtual_network.vnet.name
+  address_prefixes     = ["10.0.3.0/24"]
+}
+
+
+resource "azurerm_network_security_group" "db_nsg" {
+  name                = "${var.prefix}-db-nsg"
+  location            = azurerm_resource_group.rg.location
+  resource_group_name = azurerm_resource_group.rg.name
+
+  security_rule {
+    name                       = "AllowPostgresFromApp"
+    priority                   = 100
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_range     = "5432"
+    source_address_prefixes    = azurerm_subnet.aca.address_prefixes
+    destination_address_prefix = "*"
+  }
+
+  security_rule {
+    name                       = "DenyAllOtherInbound"
+    priority                   = 4000
+    direction                  = "Inbound"
+    access                     = "Deny"
+    protocol                   = "*"
+    source_port_range          = "*"
+    destination_port_range     = "*"
+    source_address_prefix      = "*"
+    destination_address_prefix = "*"
+  }
+}
+
+resource "azurerm_subnet_network_security_group_association" "db_nsg_assoc" {
+  subnet_id                 = azurerm_subnet.db.id
+  network_security_group_id = azurerm_network_security_group.db_nsg.id
+}
+===== terraform/oidc.tf =====
+data "azurerm_client_config" "current" {}
+
+resource "azurerm_user_assigned_identity" "github_oidc" {
+  count               = var.github_repo != "" ? 1 : 0
+  name                = "${var.prefix}-github-oidc"
+  resource_group_name = azurerm_resource_group.rg.name
+  location            = azurerm_resource_group.rg.location
+}
+
+resource "azurerm_federated_identity_credential" "github_main" {
+  count               = var.github_repo != "" ? 1 : 0
+  name                = "github-main-branch"
+  resource_group_name = azurerm_resource_group.rg.name
+  audience            = ["api://AzureADTokenExchange"]
+  issuer              = "https://token.actions.githubusercontent.com"
+  parent_id           = azurerm_user_assigned_identity.github_oidc[0].id
+  subject = "repo:Somk0@181601062/cloud_tech@1460549341:environment:claud_tech"
+}
+
+resource "azurerm_role_assignment" "github_acr_push" {
+  count                = var.github_repo != "" ? 1 : 0
+  scope                = azurerm_container_registry.acr.id
+  role_definition_name = "AcrPush"
+  principal_id         = azurerm_user_assigned_identity.github_oidc[0].principal_id
+}
+
+resource "azurerm_role_assignment" "github_aca_contributor" {
+  count                = var.github_repo != "" ? 1 : 0
+  scope                = azurerm_resource_group.rg.id
+  role_definition_name = "Contributor"
+  principal_id         = azurerm_user_assigned_identity.github_oidc[0].principal_id
+}
+===== terraform/outputs.tf =====
+output "public_url" {
+  description = "publik addres"
+  value       = "http://${azurerm_public_ip.appgw_pip.ip_address}"
+}
+
+output "acr_name" {
+  value = azurerm_container_registry.acr.name
+}
+
+output "acr_login_server" {
+  value = azurerm_container_registry.acr.login_server
+}
+
+output "resource_group_name" {
+  value = azurerm_resource_group.rg.name
+}
+
+output "container_app_name" {
+  value = azurerm_container_app.app.name
+}
+
+output "azure_client_id" {
+  value = var.github_repo != "" ? azurerm_user_assigned_identity.github_oidc[0].client_id : ""
+}
+
+output "azure_tenant_id" {
+  value = data.azurerm_client_config.current.tenant_id
+}
+
+output "azure_subscription_id" {
+  value = data.azurerm_client_config.current.subscription_id
+}
+===== terraform/variables.tf =====
+variable "prefix" {
+  description = "Унікальний префікс для ресурсів (лише малі літери та цифри)"
+  type        = string
+  default     = "clouddemo"
+}
+
+variable "location" {
+  description = "Регіон Azure"
+  type        = string
+  default     = "polandcentral" 
+}
+
+variable "github_repo" {
+  description = "Репозиторій GitHub у форматі owner/repo для OIDC (залиште порожнім, щоб пропустити)"
+  type        = string
+  default     = ""
+}
+===== terraform/versions.tf =====
+terraform {
+  required_version = ">= 1.5.0"
+  required_providers {
+    azurerm = { source = "hashicorp/azurerm", version = "~> 4.0" }
+    random  = { source = "hashicorp/random",  version = "~> 3.6" }
+    null    = { source = "hashicorp/null",    version = "~> 3.2" }
+  }
+}
+
+provider "azurerm" {
+  features {}
+}
