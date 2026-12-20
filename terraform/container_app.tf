@@ -135,6 +135,21 @@ resource "azurerm_container_app" "app" {
         name        = "JWT_SECRET"
         secret_name = "jwt-secret"
       }
+
+      env {
+        name  = "REDIS_URL"
+        value = "redis://${azurerm_container_app.redis.name}:6379/0"
+      }
+
+      env {
+        name  = "CACHE_ENABLED"
+        value = tostring(var.cache_enabled)
+      }
+
+      env {
+        name  = "CACHE_TTL"
+        value = "45"
+      }
     }
   }
 
@@ -161,3 +176,40 @@ resource "azurerm_container_app" "app" {
   ]
 }
 
+variable "cache_enabled" {
+  description = "Enable Redis cache-aside in API"
+  type        = bool
+  default     = true
+}
+
+resource "azurerm_container_app" "redis" {
+  name                         = "${var.prefix}-redis"
+  container_app_environment_id = azurerm_container_app_environment.env.id
+  resource_group_name          = azurerm_resource_group.rg.name
+  revision_mode                = "Single"
+  workload_profile_name        = "Consumption"
+
+  template {
+    min_replicas = 1
+    max_replicas = 1
+
+    container {
+      name   = "redis"
+      image  = "redis:7-alpine"
+      cpu    = 0.25
+      memory = "0.5Gi"
+    }
+  }
+
+  ingress {
+    external_enabled = false
+    target_port      = 6379
+    exposed_port     = 6379
+    transport        = "tcp"
+
+    traffic_weight {
+      latest_revision = true
+      percentage      = 100
+    }
+  }
+}

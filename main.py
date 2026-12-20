@@ -9,6 +9,8 @@ from pathlib import Path
 import jwt
 import psycopg2
 import threading
+import json
+import redis
 from contextlib import contextmanager
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -34,10 +36,44 @@ JWT_EXPIRE_HOURS = 24
 APP_VERSION = os.getenv("APP_VERSION", "v2.0")
 DB_MAX_CONNECTIONS = int(os.getenv("DB_MAX_CONNECTIONS", "5"))
 db_slots = threading.BoundedSemaphore(DB_MAX_CONNECTIONS)
+REDIS_URL = os.getenv("REDIS_URL", "")
+CACHE_ENABLED = os.getenv("CACHE_ENABLED", "false").lower() == "true"
+CACHE_TTL = int(os.getenv("CACHE_TTL", "45"))
 
+
+
+def cache_get(key: str):
+    if not redis_client:
+        return None
+    try:
+        raw = redis_client.get(key)
+        if raw is not None:
+            print(f"CACHE_HIT key={key}", flush=True)
+            return json.loads(raw)
+        print(f"CACHE_MISS key={key}", flush=True)
+    except Exception as e:
+        print(f"CACHE_ERROR op=get err={e}", flush=True)
+    return None
+
+
+def cache_set(key: str, value, ttl: int = CACHE_TTL):
+    if not redis_client:
+        return
+    try:
+        redis_client.setex(key, ttl, json.dumps(value))
+    except Exception as e:
+        print(f"CACHE_ERROR op=set err={e}", flush=True)
 
 security = HTTPBearer()
 
+redis_client = None
+if CACHE_ENABLED and REDIS_URL:
+    redis_client = redis.Redis.from_url(
+        REDIS_URL,
+        decode_responses=True,
+        socket_connect_timeout=1,
+        socket_timeout=1,
+    )
 
 @contextmanager
 def get_db():
@@ -224,13 +260,21 @@ def get_me(current_user=Depends(get_current_user)):
 
 @app.get("/api/tasks", tags=["Tasks"])
 def get_tasks(current_user=Depends(get_current_user)):
+    cache_key = f"tasks:user:{current_user['id']}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT id, title, description, completed FROM tasks WHERE user_id = %s ORDER BY id DESC",
                 (current_user["id"],),
             )
-            return cur.fetchall()
+            tasks = cur.fetchall()
+
+    cache_set(cache_key, tasks)
+    return tasks
 
 @app.get("/api/tasks/{task_id}", tags=["Tasks"])
 def get_task(task_id: int, current_user=Depends(get_current_user)):
@@ -293,3 +337,21 @@ def delete_task(task_id: int, current_user=Depends(get_current_user)):
         if deleted_count == 0:
             raise HTTPException(status_code=404, detail="Завдання не знайдено")
         return {"message": "Завдання видалено"}
+
+
+@app.get("/api/cache/stats", tags=["System"])
+def cache_stats():
+    if not redis_client:
+        return {"enabled": False}
+    info = redis_client.info("stats")
+    hits = info.get("keyspace_hits", 0)
+    misses = info.get("keyspace_misses", 0)
+    total = hits + misses
+    hit_rate = round((hits / total) * 100, 2) if total > 0 else 0.0
+    return {
+        "enabled": True,
+        "ttl_seconds": CACHE_TTL,
+        "hits": hits,
+        "misses": misses,
+        "hit_rate_percent": hit_rate,
+    }
