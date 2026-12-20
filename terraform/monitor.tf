@@ -1,14 +1,19 @@
+############################################
+# Monitoring: email alerts + dashboard
+# App logs already go to Log Analytics (container_app.tf)
+############################################
 
 variable "alert_email" {
-  description = "Email, на який надсилати алерти"
+  description = "Email for alert notifications"
   type        = string
 }
 
-
+# ---------- Where to send notifications ----------
 resource "azurerm_monitor_action_group" "email" {
   name                = "${var.prefix}-alerts-ag"
   resource_group_name = azurerm_resource_group.rg.name
-  short_name          = "cloudalert" 
+  short_name          = "cloudalert" # max 12 characters
+
   email_receiver {
     name                    = "owner"
     email_address           = var.alert_email
@@ -16,12 +21,12 @@ resource "azurerm_monitor_action_group" "email" {
   }
 }
 
-
+# ---------- Alert 1: 5xx responses from the app ----------
 resource "azurerm_monitor_metric_alert" "http_5xx" {
   name                = "${var.prefix}-alert-5xx"
   resource_group_name = azurerm_resource_group.rg.name
   scopes              = [azurerm_container_app.app.id]
-  description         = "Більше 5 відповідей 5xx за 5 хвилин"
+  description         = "More than 5 responses with 5xx in 5 minutes"
   severity            = 2
   frequency           = "PT1M"
   window_size         = "PT5M"
@@ -46,12 +51,12 @@ resource "azurerm_monitor_metric_alert" "http_5xx" {
   }
 }
 
-
+# ---------- Alert 2: load balancer health check fails ----------
 resource "azurerm_monitor_metric_alert" "unhealthy_backend" {
   name                = "${var.prefix}-alert-unhealthy-backend"
   resource_group_name = azurerm_resource_group.rg.name
   scopes              = [azurerm_application_gateway.appgw.id]
-  description         = "Application Gateway бачить нездоровий backend"
+  description         = "Application Gateway sees an unhealthy backend"
   severity            = 1
   frequency           = "PT1M"
   window_size         = "PT5M"
@@ -70,102 +75,180 @@ resource "azurerm_monitor_metric_alert" "unhealthy_backend" {
   }
 }
 
+# ---------- Application Gateway access log -> Log Analytics ----------
+# Needed for the p95 latency tile (table AGWAccessLogs, column TimeTaken).
+resource "azurerm_monitor_diagnostic_setting" "appgw_logs" {
+  name                           = "${var.prefix}-appgw-diag"
+  target_resource_id             = azurerm_application_gateway.appgw.id
+  log_analytics_workspace_id     = azurerm_log_analytics_workspace.logs.id
+  log_analytics_destination_type = "Dedicated"
 
+  enabled_log {
+    category = "ApplicationGatewayAccessLog"
+  }
+}
+
+# ---------- Dashboard ----------
+# Layout (3 tiles per row):
+#   0 Replica count      1 CPU usage (%)     2 Requests per minute
+#   3 5xx responses      4 Latency p95 (ms)  5 Avg response time (ms)
 locals {
-  app_id = azurerm_container_app.app.id
-  gw_id  = azurerm_application_gateway.appgw.id
-
- 
-  dashboard_charts = [
+  # aggregation codes in dashboard JSON: 1 = Sum, 4 = Average
+  metric_tiles = [
     {
-      title       = "Requests"
-      resource_id = local.app_id
-      namespace   = "microsoft.app/containerapps"
-      metric      = "Requests"
-      aggregation = 1
-      display     = "Requests"
+      tile         = 0
+      title        = "Replica count"
+      metric       = "Replicas"
+      aggregation  = 4
+      display      = "Replica count"
+      filter_key   = ""
+      filter_value = ""
     },
     {
-      title       = "Application Gateway"
-      resource_id = local.gw_id
-      namespace   = "microsoft.network/applicationgateways"
-      metric      = "FailedRequests"
-      aggregation = 1
-      display     = "Failed Requests"
+      tile         = 1
+      title        = "CPU usage (%)"
+      metric       = "CpuPercentage"
+      aggregation  = 4
+      display      = "CPU usage (%)"
+      filter_key   = ""
+      filter_value = ""
     },
     {
-      title       = "Application Gateway latent"
-      resource_id = local.gw_id
-      namespace   = "microsoft.network/applicationgateways"
-      metric      = "ApplicationGatewayTotalTime"
-      aggregation = 4
-      display     = "Application Gateway Total Time"
+      tile         = 2
+      title        = "Requests per minute"
+      metric       = "Requests"
+      aggregation  = 1
+      display      = "Requests"
+      filter_key   = ""
+      filter_value = ""
     },
     {
-      title       = "Нhealth check"
-      resource_id = local.gw_id
-      namespace   = "microsoft.network/applicationgateways"
-      metric      = "UnhealthyHostCount"
-      aggregation = 4
-      display     = "Unhealthy Host Count"
+      tile         = 3
+      title        = "5xx responses"
+      metric       = "Requests"
+      aggregation  = 1
+      display      = "Requests (5xx)"
+      filter_key   = "statusCodeCategory"
+      filter_value = "5xx"
     },
     {
-      title       = "nanocores"
-      resource_id = local.app_id
-      namespace   = "microsoft.app/containerapps"
-      metric      = "UsageNanoCores"
-      aggregation = 4
-      display     = "CPU Usage"
-    },
-    {
-      title       = "байти"
-      resource_id = local.app_id
-      namespace   = "microsoft.app/containerapps"
-      metric      = "WorkingSetBytes"
-      aggregation = 4
-      display     = "Memory Working Set"
+      tile         = 5
+      title        = "Avg response time (ms)"
+      metric       = "ResponseTime"
+      aggregation  = 4
+      display      = "Response time (ms)"
+      filter_key   = ""
+      filter_value = ""
     },
   ]
 
-  dashboard_chart_defs = {
-    for i, c in local.dashboard_charts : tostring(i) => {
-      metrics = [{
-        resourceMetadata    = { id = c.resource_id }
-        name                = c.metric
-        aggregationType     = c.aggregation
-        namespace           = c.namespace
-        metricVisualization = { displayName = c.display }
-      }]
-      title           = c.title
-      titleKind       = 2
-      visualization   = { chartType = 2 }
-      openBladeOnClick = { openBlade = true }
-    }
-  }
-
-  dashboard_parts = {
-    for i, c in local.dashboard_charts : tostring(i) => {
+  metric_parts = {
+    for t in local.metric_tiles : tostring(t.tile) => {
       position = {
-        x       = (i % 2) * 6
-        y       = floor(i / 2) * 4
-        colSpan = 6
+        x       = (t.tile % 3) * 4
+        y       = floor(t.tile / 3) * 4
+        colSpan = 4
         rowSpan = 4
       }
       metadata = {
         type = "Extension/HubsExtension/PartType/MonitorChartPart"
         inputs = [
-          { name = "options", value = { chart = local.dashboard_chart_defs[tostring(i)] } },
+          {
+            name = "options"
+            value = {
+              chart = {
+                metrics = [{
+                  resourceMetadata    = { id = azurerm_container_app.app.id }
+                  name                = t.metric
+                  aggregationType     = t.aggregation
+                  namespace           = "microsoft.app/containerapps"
+                  metricVisualization = { displayName = t.display }
+                }]
+                title            = t.title
+                titleKind        = 2
+                visualization    = { chartType = 2 }
+                openBladeOnClick = { openBlade = true }
+                filterCollection = {
+                  filters = t.filter_key == "" ? [] : [{
+                    key      = t.filter_key
+                    operator = 0
+                    values   = [t.filter_value]
+                  }]
+                }
+              }
+            }
+          },
           { name = "sharedTimeRange", isOptional = true },
           { name = "isShared", isOptional = true },
         ]
         settings = {
           content = {
-            options = { chart = local.dashboard_chart_defs[tostring(i)] }
+            options = {
+              chart = {
+                metrics = [{
+                  resourceMetadata    = { id = azurerm_container_app.app.id }
+                  name                = t.metric
+                  aggregationType     = t.aggregation
+                  namespace           = "microsoft.app/containerapps"
+                  metricVisualization = { displayName = t.display }
+                }]
+                title            = t.title
+                titleKind        = 2
+                visualization    = { chartType = 2 }
+                openBladeOnClick = { openBlade = true }
+                filterCollection = {
+                  filters = t.filter_key == "" ? [] : [{
+                    key      = t.filter_key
+                    operator = 0
+                    values   = [t.filter_value]
+                  }]
+                }
+              }
+            }
           }
         }
       }
     }
   }
+
+  # p95 latency from the Application Gateway access log (Log Analytics tile)
+  p95_query = <<-KQL
+    AGWAccessLogs
+    | summarize p95_ms = percentile(TimeTaken, 95) * 1000 by bin(TimeGenerated, 1m)
+    | order by TimeGenerated asc
+  KQL
+
+  p95_part = {
+    position = { x = 4, y = 4, colSpan = 4, rowSpan = 4 }
+    metadata = {
+      type = "Extension/Microsoft_OperationsManagementSuite_Workspace/PartType/LogsDashboardPart"
+      inputs = [
+        { name = "Scope", value = { resourceIds = [azurerm_log_analytics_workspace.logs.id] }, isOptional = true },
+        { name = "Query", value = local.p95_query, isOptional = true },
+        { name = "TimeRange", value = "PT1H", isOptional = true },
+        { name = "Version", value = "2.0", isOptional = true },
+        { name = "ControlType", value = "FrameControlChart", isOptional = true },
+        { name = "SpecificChart", value = "Line", isOptional = true },
+        { name = "PartTitle", value = "Latency p95 (ms)", isOptional = true },
+        { name = "PartSubTitle", value = "Application Gateway access log", isOptional = true },
+        {
+          name = "Dimensions"
+          value = {
+            xAxis       = { name = "TimeGenerated", type = "datetime" }
+            yAxis       = [{ name = "p95_ms", type = "real" }]
+            splitBy     = []
+            aggregation = "Sum"
+          }
+          isOptional = true
+        },
+        { name = "LegendOptions", value = { isEnabled = true, position = "Bottom" }, isOptional = true },
+        { name = "IsQueryContainTimeRange", value = false, isOptional = true },
+      ]
+      settings = {}
+    }
+  }
+
+  dashboard_parts = merge(local.metric_parts, { "4" = local.p95_part })
 }
 
 resource "azurerm_portal_dashboard" "main" {
@@ -174,7 +257,7 @@ resource "azurerm_portal_dashboard" "main" {
   location            = azurerm_resource_group.rg.location
 
   tags = {
-    hidden-title = "${var.prefix} моніторинг"
+    hidden-title = "${var.prefix} monitoring"
   }
 
   dashboard_properties = jsonencode({
@@ -193,6 +276,8 @@ resource "azurerm_portal_dashboard" "main" {
       }
     }
   })
+
+  depends_on = [azurerm_monitor_diagnostic_setting.appgw_logs]
 }
 
 output "dashboard_url" {
